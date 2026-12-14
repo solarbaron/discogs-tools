@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Scan a Discogs seller's inventory and rank listings by value.
+"""Scan a Discogs seller's whole inventory for have/want, want/have ratio
+and RateYourMusic ratings: fast, about one API call per 100 listings.
 
-For every listing it works out have/want and the want/have ratio, what the
-copy is worth in its condition (Discogs price suggestions), how far the asking
-price is below or above that, and optionally the RateYourMusic rating.
+It does not judge prices. Real sale prices are only on Discogs' sales-history
+pages, which this script cannot read (Cloudflare and login); the userscript's
+"Scan whole inventory" panel prices a shop from them. `--suggestions` adds
+Discogs' own price suggestion as an extra column for reference only: it is a
+fixed formula that can be far from what copies actually sell for.
 
-Only the standard library is used. Results are cached in SQLite, so re-runs
-are fast.
+Only the standard library is used. Results are cached in SQLite.
 
     export DISCOGS_TOKEN=...            # discogs.com/settings/developers
-    python3 discogs_scan.py SELLER --min-want 50 --min-ratio 1.5 --sort savings --html report.html
+    python3 discogs_scan.py SELLER --min-want 50 --min-ratio 1.5 --html report.html
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 USER_AGENT = f"DiscogsDealChecker/{__version__} (+local CLI)"
 API = "https://api.discogs.com"
 
@@ -47,10 +49,6 @@ COND_ORDER = [c[0] for c in CONDITIONS]
 COND_BY_NAME = {name: code for code, name, _ in CONDITIONS}
 COND_RE = re.compile(r"\((NM or M-|M|VG\+|VG|G\+|G|F|P)\)")
 
-DEFAULT_THRESHOLDS = {"steal": 0.35, "good": 0.15, "fair": 0.10, "high": 0.30}
-VERDICTS = ["steal", "good", "fair", "high", "overpriced"]
-
-
 def cond_code(text: str | None) -> str | None:
     if not text:
         return None
@@ -60,20 +58,6 @@ def cond_code(text: str | None) -> str | None:
     if not m:
         return None
     return "NM" if m.group(1) == "NM or M-" else m.group(1)
-
-
-def verdict_for(deal: float | None, t: dict = DEFAULT_THRESHOLDS) -> str | None:
-    if deal is None:
-        return None
-    if deal >= t["steal"]:
-        return "steal"
-    if deal >= t["good"]:
-        return "good"
-    if deal >= -t["fair"]:
-        return "fair"
-    if deal >= -t["high"]:
-        return "high"
-    return "overpriced"
 
 
 def rym_key(url: str | None) -> str | None:
@@ -221,7 +205,9 @@ class Discogs:
         try:
             j = self.get(f"/marketplace/price_suggestions/{rid}")
         except HttpError as e:
-            if e.status == 404:
+            # Discogs answers 404 both for "no data" and for accounts without
+            # seller settings; only the message tells them apart.
+            if e.status == 404 and "seller settings" not in e.message.lower():
                 return None
             if e.status < 500:
                 self.suggestions_error = e.message
@@ -361,30 +347,33 @@ class Row:
     sleeve: str | None
     price: float | None
     price_cur: str | None
+    order: int = 0
     price_disp: float | None = None
     have: int | None = None
     want: int | None = None
     ratio: float | None = None
-    worth: float | None = None
-    savings: float | None = None
-    deal: float | None = None
-    verdict: str | None = None
+    suggestion: float | None = None  # Discogs price suggestion for this condition (reference only)
     rym_url: str | None = None
     rym_rating: float | None = None
     rym_count: int | None = None
     extra: dict = field(default_factory=dict)
 
+    @property
+    def vs_suggestion(self) -> float | None:
+        """% above (+) or below (-) the Discogs suggestion."""
+        if self.suggestion and self.price_disp is not None:
+            return (self.price_disp - self.suggestion) / self.suggestion * 100
+        return None
+
 
 SORTS = {
-    "worth": (lambda r: r.worth, True),
-    "savings": (lambda r: r.savings, True),
-    "deal": (lambda r: r.deal, True),
     "ratio": (lambda r: r.ratio, True),
     "want": (lambda r: r.want, True),
     "have": (lambda r: r.have, False),
+    "price": (lambda r: r.price_disp, False),
     "rym": (lambda r: r.rym_rating, True),
     "rymcount": (lambda r: r.rym_count, True),
-    "price": (lambda r: r.price_disp, False),
+    "listed": (lambda r: r.order, False),
 }
 
 
@@ -395,7 +384,7 @@ def sort_rows(rows: list[Row], key: str) -> list[Row]:
     return sorted(known, key=fn, reverse=desc) + unknown
 
 
-def listing_to_row(listing: dict) -> Row:
+def listing_to_row(listing: dict, order: int = 0) -> Row:
     rel = listing.get("release") or {}
     stats = ((rel.get("stats") or {}).get("community")) or {}
     price = listing.get("price") or {}
@@ -404,7 +393,7 @@ def listing_to_row(listing: dict) -> Row:
         listing_id=listing["id"],
         listing_url=listing.get("uri") or f"https://www.discogs.com/sell/item/{listing['id']}",
         release_id=rel.get("id"),
-        artist=rel.get("artist") or "",
+        artist=re.sub(r"\s*\(\d+\)$", "", rel.get("artist") or ""),
         title=rel.get("title") or rel.get("description") or "",
         fmt=rel.get("format") or "",
         year=rel.get("year") or None,
@@ -412,6 +401,7 @@ def listing_to_row(listing: dict) -> Row:
         sleeve=listing.get("sleeve_condition"),
         price=price.get("value"),
         price_cur=price.get("currency"),
+        order=order,
         have=have,
         want=want,
         ratio=(want / max(have, 1)) if have is not None and want is not None else None,
@@ -430,19 +420,11 @@ def passes_stats(r: Row, a) -> bool:
         return False
     if a.min_cond and (r.cond is None or COND_ORDER.index(r.cond) > COND_ORDER.index(a.min_cond)):
         return False
-    if a.max_price is not None and r.price_disp is not None and r.price_disp > a.max_price:
-        return False
-    return True
-
-
-def passes_price(r: Row, a) -> bool:
-    if a.min_deal is not None:
-        if r.deal is None or r.deal * 100 < a.min_deal:
+    if r.price_disp is not None:
+        if a.max_price is not None and r.price_disp > a.max_price:
             return False
-    if r.verdict and r.verdict in a.hide:
-        return False
-    if a.hide_unknown and r.worth is None:
-        return False
+        if a.min_price is not None and r.price_disp < a.min_price:
+            return False
     return True
 
 
@@ -458,11 +440,10 @@ def scan(a) -> list[Row]:
     cache = Cache(Path(a.cache).expanduser())
     dg = Discogs(a.token, cache, refresh=a.refresh)
     fx = FX(cache)
-    thresholds = {**DEFAULT_THRESHOLDS, **{k: v / 100 for k, v in (a.thresholds or {}).items()}}
 
     rows = []
     for listing in dg.inventory(a.seller, a.inv_sort, a.inv_order, a.max_listings):
-        r = listing_to_row(listing)
+        r = listing_to_row(listing, len(rows))
         r.price_disp = fx.convert(r.price, r.price_cur, a.currency)
         rows.append(r)
 
@@ -480,23 +461,18 @@ def scan(a) -> list[Row]:
         log("")
 
     rows = [r for r in rows if passes_stats(r, a)]
-    log(f"{len(rows)} listings pass the have/want/condition filters")
+    log(f"{len(rows)} listings pass the filters")
 
-    if not a.no_prices:
+    if a.suggestions:
         for i, r in enumerate(rows, 1):
-            log(f"\r  pricing {i}/{len(rows)}", end="")
+            log(f"\r  Discogs suggestions {i}/{len(rows)}", end="")
             sug = dg.price_suggestions(r.release_id)
             if sug and r.cond and r.cond in sug:
                 s = sug[r.cond]
-                r.worth = fx.convert(s["value"], s.get("currency"), a.currency)
-            if r.worth and r.price_disp is not None:
-                r.savings = r.worth - r.price_disp
-                r.deal = r.savings / r.worth
-                r.verdict = verdict_for(r.deal, thresholds)
+                r.suggestion = fx.convert(s["value"], s.get("currency"), a.currency)
             if dg.suggestions_error:
                 break
         log("")
-        rows = [r for r in rows if passes_price(r, a)]
 
     if a.rym or a.rym_json:
         export = {}
@@ -527,21 +503,13 @@ def scan(a) -> list[Row]:
 # output
 # --------------------------------------------------------------------------
 
-def fmt_money(v, cur):
-    return "" if v is None else f"{v:,.2f} {cur}"
+def _r(v, d=2):
+    return None if v is None else round(v, d)
 
 
-def fmt_pct(d):
-    return "" if d is None else f"{-d * 100:+.0f}%"
-
-
-def to_dict(r: Row, cur: str) -> dict:
-    return {
-        "deal_pct": None if r.deal is None else round(r.deal * 100, 1),
-        "verdict": r.verdict,
-        "price": None if r.price_disp is None else round(r.price_disp, 2),
-        "worth": None if r.worth is None else round(r.worth, 2),
-        "savings": None if r.savings is None else round(r.savings, 2),
+def to_dict(r: Row, cur: str, suggestions: bool) -> dict:
+    d = {
+        "price": _r(r.price_disp),
         "currency": cur,
         "listed_price": r.price,
         "listed_currency": r.price_cur,
@@ -549,7 +517,12 @@ def to_dict(r: Row, cur: str) -> dict:
         "sleeve": r.sleeve,
         "have": r.have,
         "want": r.want,
-        "ratio": None if r.ratio is None else round(r.ratio, 3),
+        "ratio": _r(r.ratio, 3),
+    }
+    if suggestions:
+        d["discogs_suggestion"] = _r(r.suggestion)
+        d["vs_suggestion_pct"] = _r(r.vs_suggestion, 1)
+    d.update({
         "rym_rating": r.rym_rating,
         "rym_count": r.rym_count,
         "rym_url": r.rym_url,
@@ -559,36 +532,46 @@ def to_dict(r: Row, cur: str) -> dict:
         "year": r.year,
         "release_id": r.release_id,
         "listing_url": r.listing_url,
-    }
+    })
+    return d
 
 
-def print_table(rows: list[Row], cur: str, top: int) -> None:
-    cols = [
-        ("vs worth", 8), ("verdict", 10), ("price", 10), ("worth", 10), ("cond", 4),
-        ("have", 6), ("want", 6), ("ratio", 6), ("RYM", 12), ("release", 44),
-    ]
+def print_table(rows: list[Row], cur: str, top: int, suggestions: bool) -> None:
+    cols = [("price", 10), ("cond", 4), ("have", 6), ("want", 6), ("ratio", 6)]
+    if suggestions:
+        cols += [("suggests", 10), ("vs sugg.", 8)]
+    cols += [("RYM", 12), ("release", 50)]
     print("  ".join(n.ljust(w) for n, w in cols))
     print("  ".join("-" * w for _, w in cols))
     for r in rows[:top]:
         rym = "" if r.rym_rating is None else f"{r.rym_rating:.2f} ({r.rym_count or '?'})"
-        name = f"{r.artist} - {r.title}"
-        vals = [
-            fmt_pct(r.deal), r.verdict or "", "" if r.price_disp is None else f"{r.price_disp:,.2f}",
-            "" if r.worth is None else f"{r.worth:,.2f}", r.cond or "?", str(r.have or ""), str(r.want or ""),
-            "" if r.ratio is None else f"{r.ratio:.2f}", rym, name[:44],
-        ]
+        vals = ["" if r.price_disp is None else f"{r.price_disp:,.2f}", r.cond or "?", str(r.have or ""),
+                str(r.want or ""), "" if r.ratio is None else f"{r.ratio:.2f}"]
+        if suggestions:
+            vals += ["" if r.suggestion is None else f"{r.suggestion:,.2f}",
+                     "" if r.vs_suggestion is None else f"{r.vs_suggestion:+.0f}%"]
+        vals += [rym, f"{r.artist} - {r.title}"[:50]]
         print("  ".join(str(v).ljust(w) for v, (_, w) in zip(vals, cols)))
     if len(rows) > top:
         print(f"… {len(rows) - top} more (use --top, --csv or --html)")
-    print(f"(prices in {cur}; 'vs worth' negative = cheaper than worth)")
+    note = f"(prices in {cur}"
+    if suggestions:
+        note += "; 'suggests' is Discogs' formula, not real sales: check sales history before trusting it"
+    print(note + ")")
 
 
-def write_csv(rows, cur, path):
+def write_csv(rows, cur, path, suggestions):
+    def text(v):  # keep spreadsheets from treating text as formulas
+        return "'" + v if isinstance(v, str) and v[:1] in "=@+-" else v
     with open(path, "w", newline="", encoding="utf-8") as f:
-        dicts = [to_dict(r, cur) for r in rows]
-        w = csv.DictWriter(f, fieldnames=list(to_dict(rows[0], cur).keys()) if rows else ["listing_url"])
+        fields = list(to_dict(Row(0, "", 0, "", "", "", None, None, None, None, None), cur, suggestions).keys())
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
-        w.writerows(dicts)
+        for r in rows:
+            d = to_dict(r, cur, suggestions)
+            for k in ("artist", "title", "format"):
+                d[k] = text(d[k])
+            w.writerow(d)
 
 
 HTML_TMPL = """<!DOCTYPE html>
@@ -601,10 +584,7 @@ input{{font:inherit;padding:4px 8px;width:280px;margin-bottom:10px}}
 table{{border-collapse:collapse;width:100%}} th,td{{padding:5px 8px;border-bottom:1px solid #e4e7eb;text-align:left;white-space:nowrap}}
 th{{position:sticky;top:0;background:#f4f5f7;cursor:pointer;user-select:none}} th:hover{{background:#e9ebef}}
 td.n{{text-align:right;font-variant-numeric:tabular-nums}} td.t{{white-space:normal;min-width:260px}}
-.v{{padding:1px 7px;border-radius:9px;font-size:12px}}
-.v-steal{{background:#0f7b3e;color:#fff}} .v-good{{background:#d8f5e3;color:#0b5d2f}} .v-fair{{background:#eef0f3}}
-.v-high{{background:#fff4d6;color:#7a5200}} .v-overpriced{{background:#fde2e1;color:#9b1c1c}}
-a{{color:#2156c9}}
+td.s{{color:#6a7280}} small{{color:#6a7280}} a{{color:#2156c9}}
 </style></head><body>
 <h1>{title}</h1><div class="sub">{subtitle}</div>
 <input id="q" placeholder="Filter by artist / title…" oninput="filt()">
@@ -623,38 +603,37 @@ for(const r of t.tBodies[0].rows)r.style.display=r.dataset.s.includes(q)?'':'non
 </script></body></html>"""
 
 
-def write_html(rows, cur, path, seller):
+def write_html(rows, cur, path, seller, suggestions):
     esc = html.escape
-    head_cols = ["vs worth", "verdict", f"price ({cur})", f"worth ({cur})", f"savings ({cur})", "cond",
-                 "have", "want", "want/have", "RYM", "# RYM", "release"]
+    head_cols = [f"price ({cur})", "cond", "have", "want", "want/have"]
+    if suggestions:
+        head_cols += [f"Discogs suggests ({cur})", "vs suggestion"]
+    head_cols += ["RYM", "# RYM", "release"]
     head = "".join(f"<th>{esc(c)}</th>" for c in head_cols)
     out = []
     for r in rows:
-        def num(v, f="{:,.2f}"):
-            return f'<td class="n" data-v="{"" if v is None else v}">{"" if v is None else f.format(v)}</td>'
-        rym = (f'<a href="{esc(r.rym_url)}" target="_blank" rel="noopener">{r.rym_rating:.2f}</a>' if r.rym_rating is not None
-               else (f'<a href="{esc(r.rym_url)}" target="_blank" rel="noopener">link</a>' if r.rym_url else ""))
+        def num(v, f="{:,.2f}", cls="n"):
+            return f'<td class="{cls}" data-v="{"" if v is None else v}">{"" if v is None else f.format(v)}</td>'
+        url = esc(r.rym_url or "")
+        rym = (f'<a href="{url}" target="_blank" rel="noopener">{r.rym_rating:.2f}</a>' if r.rym_rating is not None
+               else (f'<a href="{url}" target="_blank" rel="noopener">link</a>' if r.rym_url else ""))
         name = f"{r.artist} – {r.title}"
         extra = " · ".join(str(x) for x in (r.fmt, r.year) if x)
-        badge = f'<span class="v v-{r.verdict}">{r.verdict}</span>' if r.verdict else ""
-        out.append(
-            f'<tr data-s="{esc(name.lower())}">'
-            f'<td class="n" data-v="{"" if r.deal is None else -r.deal}">{fmt_pct(r.deal)}</td>'
-            f'<td data-v="{"" if r.verdict is None else VERDICTS.index(r.verdict)}">'
-            f'{badge}</td>'
-            + num(r.price_disp) + num(r.worth) + num(r.savings)
-            + f'<td data-v="{"" if r.cond is None else COND_ORDER.index(r.cond)}">{esc(r.cond or "?")}</td>'
-            + num(r.have, "{:,}") + num(r.want, "{:,}") + num(r.ratio, "{:.2f}")
-            + f'<td class="n" data-v="{"" if r.rym_rating is None else r.rym_rating}">{rym}</td>'
-            + num(r.rym_count, "{:,}")
-            + f'<td class="t" data-v="{esc(name.lower())}"><a href="{esc(r.listing_url)}" target="_blank" rel="noopener">{esc(name)}</a>'
-            f' <small>{esc(extra)}</small> <a href="https://www.discogs.com/release/{r.release_id}" target="_blank" rel="noopener"><small>release</small></a></td>'
-            "</tr>"
-        )
-    Path(path).write_text(HTML_TMPL.format(
-        title=esc(f"Deal scan: {seller}"),
-        subtitle=esc(f"{len(rows)} listings · {time.strftime('%Y-%m-%d %H:%M')} · click a column to sort"),
-        head=head, body="\n".join(out)), encoding="utf-8")
+        cells = (num(r.price_disp)
+                 + f'<td data-v="{"" if r.cond is None else COND_ORDER.index(r.cond)}">{esc(r.cond or "?")}</td>'
+                 + num(r.have, "{:,}") + num(r.want, "{:,}") + num(r.ratio, "{:.2f}"))
+        if suggestions:
+            cells += num(r.suggestion, cls="n s") + num(r.vs_suggestion, "{:+.0f}%", cls="n s")
+        cells += (f'<td class="n" data-v="{"" if r.rym_rating is None else r.rym_rating}">{rym}</td>'
+                  + num(r.rym_count, "{:,}")
+                  + f'<td class="t" data-v="{esc(name.lower())}"><a href="{esc(r.listing_url)}" target="_blank" rel="noopener">{esc(name)}</a>'
+                  f' <small>{esc(extra)}</small> <a href="https://www.discogs.com/release/{r.release_id}" target="_blank" rel="noopener"><small>release</small></a></td>')
+        out.append(f'<tr data-s="{esc(name.lower())}">{cells}</tr>')
+    sub = f"{len(rows)} listings · {time.strftime('%Y-%m-%d %H:%M')} · click a column to sort"
+    if suggestions:
+        sub += " · 'Discogs suggests' is Discogs' formula, not real sales"
+    Path(path).write_text(HTML_TMPL.format(title=esc(f"Inventory scan: {seller}"), subtitle=esc(sub),
+                                           head=head, body="\n".join(out)), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -662,53 +641,43 @@ def write_html(rows, cur, path, seller):
 # --------------------------------------------------------------------------
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Rank a Discogs seller's inventory by value, have/want and RYM rating.")
+    p = argparse.ArgumentParser(
+        description="Scan a Discogs seller's inventory for have/want, want/have ratio and RYM ratings. "
+                    "For prices based on real sales use the userscript's 'Scan whole inventory' panel.")
     p.add_argument("seller", help="Discogs seller username")
     p.add_argument("--token", default=os.environ.get("DISCOGS_TOKEN"), help="personal access token (or set DISCOGS_TOKEN)")
-    p.add_argument("--currency", default="EUR", help="currency to compare in (default EUR)")
-    g = p.add_argument_group("filters (applied before the slower lookups where possible)")
+    p.add_argument("--currency", default="EUR", help="currency to show prices in (default EUR)")
+    g = p.add_argument_group("filters")
     g.add_argument("--min-have", type=int)
     g.add_argument("--max-have", type=int)
     g.add_argument("--min-want", type=int)
     g.add_argument("--min-ratio", type=float, help="minimum want/have ratio")
     g.add_argument("--min-cond", choices=COND_ORDER, help="minimum media condition")
+    g.add_argument("--min-price", type=float, help="minimum price in --currency")
     g.add_argument("--max-price", type=float, help="maximum price in --currency")
-    g.add_argument("--min-deal", type=float, help="minimum %% below worth (e.g. 15); excludes listings with no price data")
-    g.add_argument("--hide", default="", help="comma-separated verdicts to drop, e.g. overpriced,high")
-    g.add_argument("--hide-unknown", action="store_true", help="drop listings with no price data")
     g.add_argument("--min-rym", type=float, help="minimum RYM rating (needs --rym/--rym-json)")
     g.add_argument("--min-rym-count", type=int, help="minimum number of RYM ratings")
     o = p.add_argument_group("output")
-    o.add_argument("--sort", choices=list(SORTS), default="deal", help="default: deal (best %% first)")
+    o.add_argument("--sort", choices=list(SORTS), default="ratio", help="default: ratio (want/have, highest first)")
     o.add_argument("--top", type=int, default=50, help="rows printed to the terminal")
     o.add_argument("--csv")
     o.add_argument("--html")
     o.add_argument("--json")
     x = p.add_argument_group("lookups")
-    x.add_argument("--no-prices", action="store_true", help="skip price suggestions (have/want only, fast)")
+    x.add_argument("--suggestions", action="store_true",
+                   help="add Discogs' price suggestion per listing as a reference column (1 API call per release; "
+                        "a formula, not real sales; needs your seller settings filled in)")
     x.add_argument("--rym", action="store_true", help="find RYM pages via MusicBrainz/Wikidata")
     x.add_argument("--rym-json", help="RYM export from the userscript (ratings + manual links)")
     x.add_argument("--max-listings", type=int, help="stop after N inventory listings")
     x.add_argument("--inv-sort", default="listed", choices=["listed", "price", "item", "artist", "label", "catno", "audio"])
     x.add_argument("--inv-order", default="desc", choices=["asc", "desc"])
-    x.add_argument("--threshold", action="append", default=[], metavar="NAME=PCT",
-                   help="verdict thresholds, e.g. --threshold good=20 (steal, good, fair, high)")
     x.add_argument("--cache", default="~/.cache/discogs-deal-checker/cache.sqlite")
-    x.add_argument("--refresh", action="store_true", help="ignore cached release/price data")
+    x.add_argument("--refresh", action="store_true", help="ignore cached release/suggestion data")
     a = p.parse_args(argv)
     if not a.token:
         p.error("a Discogs token is required (--token or DISCOGS_TOKEN). Create one at discogs.com/settings/developers")
     a.currency = a.currency.upper()
-    a.hide = {h.strip() for h in a.hide.split(",") if h.strip()}
-    bad = a.hide - set(VERDICTS)
-    if bad:
-        p.error(f"unknown verdicts in --hide: {', '.join(bad)} (use {', '.join(VERDICTS)})")
-    a.thresholds = {}
-    for t in a.threshold:
-        k, _, v = t.partition("=")
-        if k not in DEFAULT_THRESHOLDS:
-            p.error(f"unknown threshold {k!r}")
-        a.thresholds[k] = float(v)
     if (a.min_rym is not None or a.min_rym_count is not None) and not (a.rym or a.rym_json):
         p.error("--min-rym/--min-rym-count need --rym and/or --rym-json")
     return a
@@ -724,15 +693,15 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         log("\ninterrupted")
         return 130
-    print_table(rows, a.currency, a.top)
+    print_table(rows, a.currency, a.top, a.suggestions)
     if a.csv:
-        write_csv(rows, a.currency, a.csv)
+        write_csv(rows, a.currency, a.csv, a.suggestions)
         log(f"wrote {a.csv}")
     if a.html:
-        write_html(rows, a.currency, a.html, a.seller)
+        write_html(rows, a.currency, a.html, a.seller, a.suggestions)
         log(f"wrote {a.html}")
     if a.json:
-        Path(a.json).write_text(json.dumps([to_dict(r, a.currency) for r in rows], indent=1), encoding="utf-8")
+        Path(a.json).write_text(json.dumps([to_dict(r, a.currency, a.suggestions) for r in rows], indent=1), encoding="utf-8")
         log(f"wrote {a.json}")
     return 0
 

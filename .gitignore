@@ -6,3 +6,4 @@ package-lock.json
 *.csv
 report*.html
 rym-export*.json
+reports/

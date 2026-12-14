@@ -20,7 +20,7 @@ INVENTORY = {
          "release": {"id": 12, "artist": "B", "title": "Two", "format": "LP", "stats": {"community": {"in_collection": 50, "in_wantlist": 120}}}},
         {"id": 3, "uri": "https://www.discogs.com/sell/item/3", "condition": "Very Good (VG)",
          "price": {"value": 10.0, "currency": "EUR"},
-         "release": {"id": 13, "artist": "C", "title": "Three", "format": "LP"}},
+         "release": {"id": 13, "artist": "=C", "title": "Three", "format": "LP"}},
         {"id": 4, "uri": "https://www.discogs.com/sell/item/4", "condition": "Good (G)",
          "price": {"value": 5.0, "currency": "EUR"},
          "release": {"id": 14, "artist": "D", "title": "Four", "format": "LP", "stats": {"community": {"in_collection": 9000, "in_wantlist": 10}}}},
@@ -77,28 +77,29 @@ class ScannerTest(unittest.TestCase):
         a = ds.parse_args(["shop", "--token", "TOKEN", "--cache", self.cache, *extra])
         return ds.scan(a)
 
-    def test_deal_sorting_and_verdicts(self):
+    def test_default_is_have_want_only(self):
         rows = self.run_scan()
-        self.assertEqual([r.listing_id for r in rows], [1, 3, 4, 2])  # 4: €5 vs €4 worth = 25% over
-        r1 = rows[0]
-        self.assertAlmostEqual(r1.worth, 24.0)
-        self.assertAlmostEqual(r1.deal, 0.375)
-        self.assertEqual(r1.verdict, "steal")
-        r2 = rows[-1]
-        self.assertAlmostEqual(r2.price_disp, 50.0)  # 55 USD at 1.1
-        self.assertEqual(r2.verdict, "overpriced")
-        r3 = next(r for r in rows if r.listing_id == 3)
-        self.assertEqual((r3.have, r3.want), (40, 80))  # filled from /releases
+        self.assertEqual([r.listing_id for r in rows], [1, 2, 3, 4])  # want/have: 3, 2.4, 2, 0.001
+        self.assertAlmostEqual(rows[1].price_disp, 50.0)  # 55 USD at 1.1
+        self.assertEqual((rows[2].have, rows[2].want), (40, 80))  # filled from /releases
+        self.assertIsNone(rows[0].suggestion)
+        self.assertFalse(any("price_suggestions" in c.args[0] for c in self.http.call_args_list))
 
-    def test_filters_skip_price_calls(self):
+    def test_filters(self):
         rows = self.run_scan("--min-ratio", "1.5", "--max-have", "1000")
-        self.assertEqual(sorted(r.listing_id for r in rows), [1, 2, 3])
-        priced = [c.args[0] for c in self.http.call_args_list if "price_suggestions" in c.args[0]]
-        self.assertFalse(any(u.endswith("/14") for u in priced))
+        self.assertEqual([r.listing_id for r in rows], [1, 2, 3])
+        rows = self.run_scan("--min-price", "10", "--max-price", "20", "--sort", "price")
+        self.assertEqual([r.listing_id for r in rows], [3, 1])
 
-    def test_hide_and_min_deal(self):
-        rows = self.run_scan("--hide", "overpriced", "--min-deal", "5", "--sort", "savings")
-        self.assertEqual([r.listing_id for r in rows], [1, 3])  # 4 is 25% over worth
+    def test_suggestions_are_reference_only(self):
+        rows = self.run_scan("--suggestions", "--min-ratio", "1.5")
+        self.assertEqual([r.listing_id for r in rows], [1, 2, 3])  # still ranked by ratio
+        r1, r2 = rows[0], rows[1]
+        self.assertAlmostEqual(r1.suggestion, 24.0)
+        self.assertAlmostEqual(r1.vs_suggestion, -37.5)
+        self.assertAlmostEqual(r2.vs_suggestion, (50 - 30) / 30 * 100)
+        priced = [c.args[0] for c in self.http.call_args_list if "price_suggestions" in c.args[0]]
+        self.assertFalse(any(u.endswith("/14") for u in priced))  # filtered out first
 
     def test_rym_lookup_and_import(self):
         export = {"format": "discogs-deal-checker-rym", "version": 1, "links": {"m103": "https://rateyourmusic.com/release/album/c/three/"},
@@ -114,19 +115,23 @@ class ScannerTest(unittest.TestCase):
         self.assertEqual([r.listing_id for r in rows], [1])
 
     def test_outputs(self):
-        rows = self.run_scan("--rym")
+        rows = self.run_scan("--rym", "--suggestions")
         out = Path(self.tmp.name)
-        ds.write_csv(rows, "EUR", out / "r.csv")
-        ds.write_html(rows, "EUR", out / "r.html", "shop<script>")
-        self.assertIn("listing_url", (out / "r.csv").read_text())
+        ds.write_csv(rows, "EUR", out / "r.csv", True)
+        ds.write_html(rows, "EUR", out / "r.html", "shop<script>", True)
+        text = (out / "r.csv").read_text()
+        self.assertTrue(text.startswith("price,currency,listed_price,listed_currency,condition,sleeve,have,want,ratio,discogs_suggestion,vs_suggestion_pct,"))
+        self.assertIn(",'=C,", text)  # no spreadsheet formulas
+        self.assertNotIn("verdict", text)
         h = (out / "r.html").read_text()
-        self.assertIn("v-steal", h)
+        self.assertIn("Discogs suggests", h)
         self.assertNotIn("shop<script>", h)
+        ds.write_csv(rows, "EUR", out / "plain.csv", False)
+        self.assertNotIn("suggestion", (out / "plain.csv").read_text().splitlines()[0])
 
     def test_helpers(self):
         self.assertEqual(ds.cond_code("Near Mint (NM or M-)"), "NM")
         self.assertEqual(ds.rym_key("https://rateyourmusic.com/release/album/x/y_z/"), "/release/album/x/y-z")
-        self.assertEqual(ds.verdict_for(-0.2), "high")
 
 
 if __name__ == "__main__":

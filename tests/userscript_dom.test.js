@@ -110,7 +110,7 @@ test('userscript annotates, sorts and filters a seller page', { skip: !JSDOM && 
   assert.match(badge(1001), /−38% · steal · worth ~€24/);
   assert.match(badge(1001), /100 have · 300 want · 3\.00×/);
   assert.match(badge(1001), /RYM 3\.90 \(1,234\)/);
-  assert.match(badge(1002), /\+52% · overpriced · worth ~€30/);
+  assert.match(badge(1002), /\+52% · overpriced · Discogs suggests €30/); // no sales -> suggestion, labelled
   assert.match(badge(1003), /40 have · 60 want · 1\.50×/); // from /releases fallback
   assert.match(badge(1003), /RYM: find/);
   assert.ok(requests.filter((r) => r.url.startsWith('https://api.discogs.com')).every((r) => r.auth === 'Discogs token=T'));

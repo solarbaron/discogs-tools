@@ -40,15 +40,23 @@ test('reference price: same-condition sales win', () => {
   assert.equal(ref.n, 3);
 });
 
-test('reference price: falls back to suggestion, then adjusted sales', () => {
+test('reference price: real sales beat Discogs suggestions', () => {
   const rates = { EUR: 1, USD: 2 };
+  const sug = { NM: { value: 50, currency: 'USD' } };
+  // 3 graded sales, none in NM: scaled from the other conditions, suggestion ignored
   const history = { sales: [{ cond: 'VG+', value: 20, currency: 'EUR' }, { cond: 'VG+', value: 20, currency: 'EUR' }, { cond: 'VG', value: 12, currency: 'EUR' }], summary: {} };
-  const sug = H.computeReference({ cond: 'NM', history, suggestions: { NM: { value: 50, currency: 'USD' } }, cur: 'EUR', rates });
-  assert.equal(sug.value, 25);
-  assert.equal(sug.source, 'suggested');
-  const adj = H.computeReference({ cond: 'NM', history, suggestions: null, cur: 'EUR', rates });
+  const adj = H.computeReference({ cond: 'NM', history, suggestions: sug, cur: 'EUR', rates });
   assert.equal(adj.source, 'sales (adjusted)');
   assert.equal(adj.value, 25); // median VG+-equivalent 20 * 1.25
+  // too few sales but a summary median: the median wins over the suggestion
+  const few = { sales: [{ cond: 'VG+', value: 20, currency: 'EUR' }], summary: { median: { value: 18, currency: 'EUR' } } };
+  assert.equal(H.computeReference({ cond: 'NM', history: few, suggestions: sug, cur: 'EUR', rates }).source, 'median (all conditions)');
+  // no sales at all: suggestion, flagged and low confidence
+  const s = H.computeReference({ cond: 'NM', history: { sales: [], summary: {} }, suggestions: sug, cur: 'EUR', rates });
+  assert.equal(s.value, 25);
+  assert.equal(s.source, 'Discogs suggestion');
+  assert.equal(s.suggestion, true);
+  assert.equal(s.confidence, 'low');
   assert.equal(H.computeReference({ cond: 'NM', history: null, suggestions: null, cur: 'EUR', rates }), null);
 });
 

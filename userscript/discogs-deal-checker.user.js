@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discogs Deal Checker
 // @namespace    discogs-deal-checker.local
-// @version      0.1.0
+// @version      0.3.0
 // @description  Shows on Discogs marketplace pages whether listings are good value, filters and sorts them by have/want/ratio and deal size, and adds RateYourMusic ratings.
 // @match        https://www.discogs.com/sell/*
 // @match        https://www.discogs.com/seller/*
@@ -128,7 +128,13 @@
 
   /**
    * Reference ("what it's worth") price for one copy in condition `cond`,
-   * in currency `cur`.
+   * in currency `cur`, from real sales wherever possible:
+   *   1. median of >= 3 sales in the same condition
+   *   2. median of all graded sales, scaled to this condition
+   *   3. the release's all-condition sales median
+   *   4. only then a Discogs price suggestion. Those come from one undisclosed
+   *      base number times fixed condition factors and can be far off real
+   *      sales (e.g. 2.7x the median), so they are marked low confidence.
    *   history:     { sales: [{cond, value, currency}], summary: {median: {value, currency}} } | null
    *   suggestions: { 'VG+': {value, currency}, ... } | null
    */
@@ -138,20 +144,12 @@
       .filter((s) => s.value != null);
     const nSales = history ? sales.length : null;
     const conf = (n) => (n >= 10 ? 'high' : n >= 5 ? 'medium' : 'low');
+    const same = cond ? sales.filter((s) => s.cond === cond) : [];
 
-    if (cond) {
-      const same = sales.filter((s) => s.cond === cond);
-      if (same.length >= minSameCond) {
-        return { value: median(same.map((s) => s.value)), source: 'sales', n: same.length, nAll: nSales, confidence: conf(same.length) };
-      }
-      const sug = suggestions && suggestions[cond];
-      if (sug) {
-        const v = convert(sug.value, sug.currency, cur, rates);
-        if (v != null) {
-          const c = nSales == null ? 'medium' : nSales >= 10 ? 'high' : nSales >= 3 ? 'medium' : 'low';
-          return { value: v, source: 'suggested', n: same.length, nAll: nSales, confidence: c };
-        }
-      }
+    if (cond && same.length >= minSameCond) {
+      return { value: median(same.map((s) => s.value)), source: 'sales', n: same.length, nAll: nSales, confidence: conf(same.length) };
+    }
+    if (cond && COND[cond]) {
       const graded = sales.filter((s) => COND[s.cond]);
       if (graded.length >= 3) {
         const base = median(graded.map((s) => s.value / COND[s.cond].factor));
@@ -161,7 +159,12 @@
     const sm = history && history.summary && history.summary.median;
     if (sm) {
       const v = convert(sm.value, sm.currency, cur, rates);
-      if (v != null) return { value: v, source: 'median (all conditions)', n: 0, nAll: nSales, confidence: 'low' };
+      if (v != null) return { value: v, source: 'median (all conditions)', n: same.length, nAll: nSales, confidence: 'low' };
+    }
+    const sug = cond && suggestions && suggestions[cond];
+    if (sug) {
+      const v = convert(sug.value, sug.currency, cur, rates);
+      if (v != null) return { value: v, source: 'Discogs suggestion', n: same.length, nAll: nSales, confidence: 'low', suggestion: true };
     }
     return null;
   }
@@ -366,6 +369,7 @@
     token: '',
     currency: 'EUR',
     useSalesHistory: true,
+    historyRate: 1,
     useSuggestions: true,
     rymLookup: true,
     rymAutoFetch: true,
@@ -435,7 +439,8 @@
     let chain = Promise.resolve();
     return (fn) => {
       const p = chain.then(async () => {
-        const wait = last + minGapMs - Date.now();
+        const gap = typeof minGapMs === 'function' ? minGapMs() : minGapMs;
+        const wait = last + gap - Date.now();
         if (wait > 0) await sleep(wait);
         try {
           return await fn();
@@ -447,8 +452,8 @@
       return p;
     };
   }
-  const discogsQ = makeQueue(1100); // API allows 60/min with a token
-  const siteQ = makeQueue(1500); // www.discogs.com pages
+  // www.discogs.com sales-history pages; rate is a setting (default 1/s).
+  const siteQ = makeQueue(() => 1000 / Math.min(Math.max(Number(settings().historyRate) || 1, 0.2), 4));
   const mbQ = makeQueue(1100); // MusicBrainz asks for <= 1 req/s
   const wdQ = makeQueue(500);
   const rymQ = makeQueue(4000); // be very gentle with RYM
@@ -462,34 +467,102 @@
 
   class NeedToken extends Error {}
 
-  async function discogsApi(path) {
+  // Discogs allows 60 API calls per sliding 60 s window (per IP). Spend that
+  // budget immediately (a few requests in parallel), and only fall back to
+  // ~1 call/s once it is used up. The X-Discogs-Ratelimit-Remaining header
+  // covers calls made elsewhere (other tabs, the CLI) on the same budget.
+  // Low-priority calls (price suggestions) wait while have/want calls queue.
+  const API_CONCURRENCY = 4;
+  const API_WINDOW = 61000; // 1 s margin: the server counts a call from when it arrives
+  const apiLimit = { sent: [], inflight: 0, limit: 60, remaining: null, lastSend: 0, pauseUntil: 0 };
+
+  // FIFO per priority, one dispatcher (no polling), so rows finish in page order.
+  const apiWaiters = { high: [], low: [] };
+  let apiTimer = null;
+  function apiSlot(low) {
+    return new Promise((resolve) => {
+      (low ? apiWaiters.low : apiWaiters.high).push(resolve);
+      apiDispatch();
+    });
+  }
+  function apiDispatch() {
+    if (apiTimer) return;
+    const L = apiLimit;
+    for (;;) {
+      const q = apiWaiters.high.length ? apiWaiters.high : apiWaiters.low;
+      if (!q.length) return;
+      const now = Date.now();
+      while (L.sent.length && now - L.sent[0] >= API_WINDOW) L.sent.shift();
+      const paused = now < L.pauseUntil;
+      const localOk = L.sent.length < L.limit;
+      const serverOk = L.remaining == null || L.remaining - L.inflight > 0 || now - L.lastSend >= 1100;
+      if (!paused && localOk && serverOk) {
+        if (L.inflight >= API_CONCURRENCY) return; // apiDone() dispatches again
+        L.sent.push(now);
+        L.inflight++;
+        L.lastSend = now;
+        q.shift()();
+        continue;
+      }
+      const wait = paused ? L.pauseUntil - now : !localOk ? L.sent[0] + API_WINDOW - now : L.lastSend + 1100 - now;
+      apiTimer = setTimeout(() => { apiTimer = null; apiDispatch(); }, Math.max(25, wait));
+      return;
+    }
+  }
+
+  function apiDone(headers, status) {
+    const L = apiLimit;
+    L.inflight--;
+    const lim = /x-discogs-ratelimit:\s*(\d+)/i.exec(headers);
+    if (lim) L.limit = +lim[1];
+    const rem = /x-discogs-ratelimit-remaining:\s*(\d+)/i.exec(headers);
+    if (rem) L.remaining = +rem[1];
+    if (status === 429) {
+      L.remaining = 0;
+      L.pauseUntil = Date.now() + 5000;
+    }
+    apiDispatch();
+  }
+
+  let authFailed = null;
+  async function discogsApi(path, { low = false } = {}) {
     const s = settings();
     if (!s.token) throw new NeedToken('No Discogs token set');
-    return discogsQ(async () => {
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const r = await gmFetch('https://api.discogs.com' + path, {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await apiSlot(low);
+      if (authFailed) {
+        apiDone('', 0);
+        throw new NeedToken(authFailed);
+      }
+      let r;
+      try {
+        r = await gmFetch('https://api.discogs.com' + path, {
           headers: { Authorization: 'Discogs token=' + s.token, Accept: 'application/json' },
           anonymous: true,
         });
-        if (r.status === 429) {
-          ui.setStatus('Discogs rate limit reached, waiting 60 s…');
-          await sleep(60000);
-          continue;
-        }
-        const rem = /x-discogs-ratelimit-remaining:\s*(\d+)/i.exec(r.headers);
-        if (rem && +rem[1] < 3) await sleep(10000);
-        let body = null;
-        try { body = JSON.parse(r.text); } catch (e) { /* non-JSON */ }
-        if (r.status === 401) throw new NeedToken((body && body.message) || 'Discogs rejected the token');
-        if (r.status >= 400) {
-          const err = new Error((body && body.message) || 'HTTP ' + r.status);
-          err.status = r.status;
-          throw err;
-        }
-        return body;
+      } catch (e) {
+        apiDone('', 0);
+        throw e;
       }
-      throw new Error('Discogs rate limit: gave up');
-    });
+      apiDone(r.headers, r.status);
+      if (r.status === 429) {
+        ui.setStatus('Discogs rate limit reached, slowing down…');
+        continue;
+      }
+      let body = null;
+      try { body = JSON.parse(r.text); } catch (e) { /* non-JSON */ }
+      if (r.status === 401) {
+        authFailed = (body && body.message) || 'Discogs rejected the token';
+        throw new NeedToken(authFailed);
+      }
+      if (r.status >= 400) {
+        const err = new Error((body && body.message) || 'HTTP ' + r.status);
+        err.status = r.status;
+        throw err;
+      }
+      return body;
+    }
+    throw new Error('Discogs rate limit: gave up');
   }
 
   const memo = new Map();
@@ -549,10 +622,11 @@
       if (c) return c;
       let j;
       try {
-        j = await discogsApi('/marketplace/price_suggestions/' + id);
+        j = await discogsApi('/marketplace/price_suggestions/' + id, { low: true });
       } catch (e) {
         if (e instanceof NeedToken) throw e;
-        if (e.status && e.status !== 404 && e.status < 500) {
+        // 404 means either "no data" or "fill out your seller settings first".
+        if (e.status && e.status < 500 && (e.status !== 404 || /seller settings/i.test(e.message))) {
           suggestionsOff = true;
           notice('Discogs price suggestions unavailable (' + e.message + '). Filling in your Discogs seller settings usually enables them. Falling back to sales history.');
         }
@@ -574,7 +648,15 @@
       if (historyOff) return null;
       const c = cacheGet('hist:' + id, 3);
       if (c) return c;
-      const r = await siteQ(() => gmFetch(location.origin + '/sell/history/' + id));
+      const r = await siteQ(async () => {
+        let res = await gmFetch(location.origin + '/sell/history/' + id);
+        for (let i = 0; i < 2 && res.status === 429; i++) {
+          ui.setStatus('Discogs is throttling sales-history pages, waiting 30 s…');
+          await sleep(30000);
+          res = await gmFetch(location.origin + '/sell/history/' + id);
+        }
+        return res;
+      });
       if (/\/login/.test(r.finalUrl) || /name=["']password["']/.test(r.text)) {
         historyOff = true;
         notice('Sales history needs you to be logged in to Discogs. Log in, then Re-scan.');
@@ -828,11 +910,14 @@
     const rates = await getFx();
     r.priceDisp = r.price ? convert(r.price.value, r.price.currency, s.currency, rates) : null;
     r.shipDisp = r.shipping ? convert(r.shipping.value, r.shipping.currency, s.currency, rates) : null;
-    const [suggestions, history] = await Promise.all([
-      s.useSuggestions ? getSuggestions(r.releaseId) : null,
-      s.useSalesHistory ? getHistory(r.releaseId).catch(() => null) : null,
-    ]);
-    r.ref = computeReference({ cond: r.cond, history, suggestions, cur: s.currency, rates });
+    // Real sales first; a Discogs suggestion (one API call) only when the
+    // release has no usable sales at all.
+    const history = s.useSalesHistory ? await getHistory(r.releaseId).catch(() => null) : null;
+    r.ref = computeReference({ cond: r.cond, history, suggestions: null, cur: s.currency, rates });
+    if (!r.ref && s.useSuggestions) {
+      const suggestions = await getSuggestions(r.releaseId);
+      r.ref = computeReference({ cond: r.cond, history, suggestions, cur: s.currency, rates });
+    }
     if (r.ref && r.priceDisp != null && r.ref.value > 0) {
       r.savings = r.ref.value - r.priceDisp;
       r.deal = r.savings / r.ref.value;
@@ -918,14 +1003,15 @@
       if (r.ref) {
         const pct = Math.round(r.deal * 100);
         const sign = pct > 0 ? '−' : '+';
-        const tip = 'Worth ≈ ' + money(r.ref.value) + ' for ' + (r.cond || '?') + ' · source: ' + r.ref.source +
+        const tip = (r.ref.suggestion ? 'No sales recorded. Discogs suggestion (a formula, often far from real sales): ' : 'Worth ≈ ') +
+          money(r.ref.value) + ' for ' + (r.cond || '?') + ' · source: ' + r.ref.source +
           (r.ref.nAll != null ? ' · ' + r.ref.nAll + ' recorded sales (' + r.ref.n + ' in this condition)' : '') +
           ' · confidence: ' + r.ref.confidence +
           (r.priceDisp != null ? ' · listing ' + money(r.priceDisp) : '') +
           (r.shipDisp != null ? ' + ' + money(r.shipDisp) + ' shipping' : '');
         b.append(h('span', { class: 'ddc-chip ddc-price ddc-c-' + (r.verdict || 'none'), title: tip },
           r.deal != null ? sign + Math.abs(pct) + '% · ' + VERDICT_LABEL[r.verdict] + ' · ' : '',
-          'worth ~' + money(r.ref.value),
+          (r.ref.suggestion ? 'Discogs suggests ' : 'worth ~') + money(r.ref.value),
           h('span', { class: 'ddc-conf ddc-conf-' + r.ref.confidence }, r.ref.confidence === 'high' ? '●●●' : r.ref.confidence === 'medium' ? '●●○' : '●○○')));
       } else {
         b.append(h('span', { class: 'ddc-chip ddc-muted', title: 'No sales history or price suggestion for this release/condition' }, 'no price data'));
@@ -1024,6 +1110,27 @@
     }
   }
 
+  // Runs fn over all items at once and rethrows the first fatal error
+  // (missing/invalid token). Concurrency is not limited here: every request
+  // waits in its source's limiter (API, sales history, MusicBrainz, RYM),
+  // which sets the real rates, so all sources stay busy in parallel.
+  const WORKERS = 1000;
+  async function pool(items, fn, workers = WORKERS) {
+    let next = 0;
+    let fatal = null;
+    const worker = async () => {
+      while (!fatal && next < items.length) {
+        try {
+          await fn(items[next++]);
+        } catch (e) {
+          fatal = fatal || e;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(workers, items.length) }, worker));
+    if (fatal) throw fatal;
+  }
+
   async function pump() {
     if (state.running) {
       state.rerun = true;
@@ -1034,32 +1141,58 @@
       do {
         state.rerun = false;
         const f = () => settings().filters;
-        const step = async (label, pred, fn) => {
-          const todo = state.rows.filter(pred);
-          let i = 0;
-          for (const r of todo) {
-            if (!pred(r)) continue;
-            ui.setStatus(label + ' ' + ++i + '/' + todo.length);
-            try {
-              await fn(r);
-            } catch (e) {
-              if (e instanceof NeedToken) throw e;
-              r.error = e.message || String(e);
-              if (label.startsWith('Have')) r.statsDone = true;
-              if (label.startsWith('Pric')) r.priceDone = true;
-              if (label.startsWith('RYM')) r.rymDone = true;
-            }
-            render(r);
-            applyView();
+        // Runs a phase for one row; errors are recorded on the row, not fatal.
+        const phase = async (r, doneFlag, fn) => {
+          try {
+            await fn(r);
+          } catch (e) {
+            if (e instanceof NeedToken) throw e;
+            r.error = e.message || String(e);
+            r[doneFlag] = true;
           }
+          render(r);
+          applyView();
         };
+        const progress = () => {
+          const need = state.rows.filter((r) => !r.statsDone || passesStats(r, f()));
+          ui.setStatus('Pricing ' + need.filter((r) => r.priceDone).length + '/' + need.length);
+        };
+
         await prefetchSellerInventory(state.rows);
-        await step('Have/want', (r) => !r.statsDone, loadStats);
-        applyView(true);
-        await step('Pricing', (r) => r.statsDone && !r.priceDone && passesStats(r, f()), loadPrice);
+        // Have/want and pricing run side by side. Have/want calls have API
+        // priority, so filters and the ratio sort are complete as early as
+        // the rate limit allows; pricing a row waits for that row's have/want
+        // (filtered-out rows are never priced) and fills the time the API
+        // budget is used up with sales-history pages.
+        const statsTodo = state.rows.filter((r) => !r.statsDone);
+        const statsReady = new Map(statsTodo.map((r) => {
+          let resolve;
+          const p = new Promise((res) => { resolve = res; });
+          return [r, { p, resolve }];
+        }));
+        let ns = 0;
+        const statsRun = pool(statsTodo, async (r) => {
+          try {
+            if (!r.statsDone) await phase(r, 'statsDone', loadStats);
+          } finally {
+            statsReady.get(r).resolve();
+          }
+          ui.setStatus('Have/want ' + ++ns + '/' + statsTodo.length);
+        }).finally(() => statsReady.forEach((x) => x.resolve()));
+        const priceRun = pool(state.rows.filter((r) => !r.priceDone), async (r) => {
+          if (statsReady.has(r)) await statsReady.get(r).p;
+          if (r.statsDone && !r.priceDone && passesStats(r, f())) await phase(r, 'priceDone', loadPrice);
+          if (ns >= statsTodo.length) progress();
+        });
+        await Promise.all([statsRun, priceRun]);
         applyView(true);
         if (settings().rymLookup) {
-          await step('RYM', (r) => r.statsDone && r.priceDone && !r.rymDone && passesStats(r, f()) && passesPrice(r, f()), loadRym);
+          const todo = state.rows.filter((r) => r.statsDone && r.priceDone && !r.rymDone && passesStats(r, f()) && passesPrice(r, f()));
+          let n = 0;
+          await pool(todo, async (r) => {
+            if (!r.rymDone) await phase(r, 'rymDone', loadRym);
+            ui.setStatus('RYM ' + ++n + '/' + todo.length);
+          });
           applyView(true);
         }
       } while (state.rerun);
@@ -1118,6 +1251,20 @@
   .ddc-modal .hint { color: #6a7280; font-size: 12px; }
   .ddc-rymbanner { position: fixed; bottom: 16px; right: 16px; z-index: 100000; background: #fff; color: #1d2330; border: 1px solid #c3c8d0; border-radius: 8px; padding: 10px 12px; font: 13px/1.4 system-ui, sans-serif; box-shadow: 0 4px 16px rgba(0,0,0,.18); max-width: 360px; }
   .ddc-rymbanner button { margin: 6px 6px 0 0; padding: 3px 8px; cursor: pointer; }
+  .ddc-controls { display: contents; }
+  .ddc-scan { position: fixed; inset: 2vh 2vw; z-index: 100001; background: #fff; color: #1d2330; border: 1px solid #c3c8d0; border-radius: 10px; box-shadow: 0 8px 32px rgba(0,0,0,.3); display: flex; flex-direction: column; font: 13px/1.4 system-ui, sans-serif; padding: 10px; }
+  .ddc-scan .ddc-bar { position: static; margin: 0 0 6px; box-shadow: none; }
+  .ddc-scan button:disabled { opacity: .45; cursor: default; }
+  .ddc-scan-status { padding: 2px 4px 6px; color: #3a4150; }
+  .ddc-scan .ddc-notices { padding: 0 4px 6px; }
+  .ddc-scan-wrap { flex: 1; overflow: auto; border-top: 1px solid #e4e7eb; }
+  .ddc-scan-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .ddc-scan-table th { position: sticky; top: 0; background: #f4f5f7; text-align: left; padding: 5px 6px; z-index: 1; }
+  .ddc-scan-table td { padding: 4px 6px; border-bottom: 1px solid #eef0f3; white-space: nowrap; vertical-align: top; }
+  .ddc-scan-table td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .ddc-scan-table td.t { white-space: normal; min-width: 280px; }
+  .ddc-scan-table a { color: #2156c9; }
+  .ddc-scan-table small { color: #6a7280; }
   `;
 
   const ui = {
@@ -1128,50 +1275,34 @@
     setStatus(t) { if (this.status) this.status.textContent = t; },
     setCount(shown, total) { if (this.count) this.count.textContent = 'Showing ' + shown + ' / ' + total; },
     renderNotices() {
-      if (!this.noticesEl) return;
-      this.noticesEl.textContent = '';
-      for (const n of notices) this.noticesEl.append(h('div', null, '⚠ ' + n));
+      for (const el of [this.noticesEl, scan.noticesEl]) {
+        if (!el) continue;
+        el.textContent = '';
+        for (const n of notices) el.append(h('div', null, '⚠ ' + n));
+      }
     },
     build(anchor) {
-      const s = settings();
-      const f = s.filters;
-      const numInput = (key, title, step) => h('input', {
-        type: 'number', step: step || '1', value: f[key], title, placeholder: '–',
-        onchange: (e) => { updateFilter(key, e.target.value); },
-      });
-      const sortSel = h('select', { onchange: (e) => { saveSettings({ sort: e.target.value }); applyView(true); } },
-        Object.entries(SORTS).map(([k, v]) => h('option', { value: k, selected: k === s.sort }, v.label)));
-      const vchk = h('span', { class: 'ddc-vchk', title: 'Hide listings with these verdicts' }, 'hide:',
-        ['overpriced', 'high'].map((v) => h('label', null, h('input', {
-          type: 'checkbox', checked: f.hideVerdicts.includes(v),
-          onchange: (e) => {
-            const cur = new Set(settings().filters.hideVerdicts);
-            e.target.checked ? cur.add(v) : cur.delete(v);
-            updateFilter('hideVerdicts', [...cur]);
-          },
-        }), VERDICT_LABEL[v])),
-        h('label', null, h('input', { type: 'checkbox', checked: f.hideUnknownPrice, onchange: (e) => updateFilter('hideUnknownPrice', e.target.checked) }), 'no data'));
       this.status = h('span', { class: 'ddc-status' }, 'Starting…');
       this.count = h('span', null, '');
       this.noticesEl = h('div', { class: 'ddc-notices' });
+      this.controls = h('span', { class: 'ddc-controls' }, buildControls(pageControlsChanged));
+      const seller = sellerFromPath();
       this.bar = h('div', { class: 'ddc-ui ddc-bar' },
         h('span', { class: 'ddc-title' }, 'Deal Checker'),
-        h('label', null, 'sort', sortSel),
-        h('label', { title: 'Minimum number of users who have it' }, 'have ≥', numInput('minHave', 'min have')),
-        h('label', { title: 'Maximum number of users who have it' }, 'have ≤', numInput('maxHave', 'max have')),
-        h('label', null, 'want ≥', numInput('minWant', 'min want')),
-        h('label', { title: 'want ÷ have' }, 'ratio ≥', numInput('minRatio', 'min want/have ratio', '0.1')),
-        h('label', { title: 'Minimum % below estimated worth (negative allows pricier)' }, 'deal % ≥', numInput('minDeal', 'min deal %')),
-        vchk,
-        h('label', null, 'RYM ≥', numInput('minRym', 'min RYM rating', '0.05')),
-        h('label', null, '# ratings ≥', numInput('minRymCount', 'min RYM ratings')),
+        this.controls,
         this.count,
+        seller ? h('button', { onclick: () => openScanPanel(), title: 'Price every listing in this shop from real sales history' }, '⇩ Scan whole inventory') : null,
         h('button', { onclick: () => rescan(true) }, '↻ Re-scan'),
         h('button', { onclick: () => this.openSettings() }, '⚙ Settings'),
         this.status,
         this.noticesEl);
       anchor.before(this.bar);
       this.renderNotices();
+    },
+    refreshControls() {
+      if (!this.controls) return;
+      this.controls.textContent = '';
+      this.controls.append(...buildControls(pageControlsChanged));
     },
     openSettings() {
       if (document.querySelector('.ddc-modal-bg')) return;
@@ -1182,6 +1313,7 @@
       inp.currency = h('input', { type: 'text', value: s.currency, maxlength: '3', style: 'flex:none;width:60px' });
       inp.useSalesHistory = h('input', { type: 'checkbox', checked: s.useSalesHistory });
       inp.useSuggestions = h('input', { type: 'checkbox', checked: s.useSuggestions });
+      inp.historyRate = h('input', { type: 'number', value: s.historyRate, min: '0.2', max: '4', step: '0.1' });
       inp.rymLookup = h('input', { type: 'checkbox', checked: s.rymLookup });
       inp.rymAutoFetch = h('input', { type: 'checkbox', checked: s.rymAutoFetch });
       inp.rymMax = h('input', { type: 'number', value: s.rymMaxAutoPerPage, min: '0' });
@@ -1195,6 +1327,7 @@
           currency: (inp.currency.value.trim() || 'EUR').toUpperCase(),
           useSalesHistory: inp.useSalesHistory.checked,
           useSuggestions: inp.useSuggestions.checked,
+          historyRate: Math.min(Math.max(parseFloat(inp.historyRate.value) || 1, 0.2), 4),
           rymLookup: inp.rymLookup.checked,
           rymAutoFetch: inp.rymAutoFetch.checked,
           rymMaxAutoPerPage: parseInt(inp.rymMax.value, 10) || 0,
@@ -1210,7 +1343,8 @@
           row('Display currency', inp.currency, 'Three-letter code, e.g. EUR, USD, GBP.'),
           h('h4', null, 'Price sources'),
           row('Use sales history', inp.useSalesHistory, 'Reads /sell/history/… pages (needs you to be logged in). Best signal: median of recent sales in the same condition.'),
-          row('Use Discogs price suggestions', inp.useSuggestions, 'API, per condition. Requires your Discogs seller settings to be filled in.'),
+          row('Sales-history pages per second', inp.historyRate, 'Usually the slowest part of pricing. Discogs publishes no limit for its website; 1/s is cautious, raise it if you are not getting throttled (max 4).'),
+          row('Use Discogs price suggestions', inp.useSuggestions, 'Last resort, only for releases with no recorded sales, and shown as low confidence: they come from a fixed formula and can be far from real sales. Requires your Discogs seller settings to be filled in.'),
           h('h4', null, 'Verdict thresholds (% vs worth)'),
           row('Steal if ≥ % below', th.steal),
           row('Good if ≥ % below', th.good),
@@ -1234,11 +1368,54 @@
     },
   };
 
-  function updateFilter(key, value) {
+  // Sort + filter controls, shared by the page toolbar and the scan panel
+  // (both read the same saved settings). onChange('sort' | 'filter').
+  function buildControls(onChange) {
     const s = settings();
-    saveSettings({ filters: { ...s.filters, [key]: value } });
+    const f = s.filters;
+    const setFilter = (key, value) => {
+      saveSettings({ filters: { ...settings().filters, [key]: value } });
+      onChange('filter');
+    };
+    const numInput = (key, title, step) => h('input', {
+      type: 'number', step: step || '1', value: f[key], title, placeholder: '–',
+      onchange: (e) => setFilter(key, e.target.value),
+    });
+    const sortSel = h('select', { onchange: (e) => { saveSettings({ sort: e.target.value }); onChange('sort'); } },
+      Object.entries(SORTS).map(([k, v]) => h('option', { value: k, selected: k === s.sort }, v.label)));
+    const vchk = h('span', { class: 'ddc-vchk', title: 'Hide listings with these verdicts' }, 'hide:',
+      ['overpriced', 'high'].map((v) => h('label', null, h('input', {
+        type: 'checkbox', checked: f.hideVerdicts.includes(v),
+        onchange: (e) => {
+          const cur = new Set(settings().filters.hideVerdicts);
+          e.target.checked ? cur.add(v) : cur.delete(v);
+          setFilter('hideVerdicts', [...cur]);
+        },
+      }), VERDICT_LABEL[v])),
+      h('label', null, h('input', { type: 'checkbox', checked: f.hideUnknownPrice, onchange: (e) => setFilter('hideUnknownPrice', e.target.checked) }), 'no data'));
+    return [
+      h('label', null, 'sort', sortSel),
+      h('label', { title: 'Minimum number of users who have it' }, 'have ≥', numInput('minHave', 'min have')),
+      h('label', { title: 'Maximum number of users who have it' }, 'have ≤', numInput('maxHave', 'max have')),
+      h('label', null, 'want ≥', numInput('minWant', 'min want')),
+      h('label', { title: 'want ÷ have' }, 'ratio ≥', numInput('minRatio', 'min want/have ratio', '0.1')),
+      h('label', { title: 'Minimum % below estimated worth (negative allows pricier)' }, 'deal % ≥', numInput('minDeal', 'min deal %')),
+      vchk,
+      h('label', null, 'RYM ≥', numInput('minRym', 'min RYM rating', '0.05')),
+      h('label', null, '# ratings ≥', numInput('minRymCount', 'min RYM ratings')),
+    ];
+  }
+
+  function pageControlsChanged(kind) {
     applyView(true);
-    pump(); // newly visible rows may need pricing / RYM
+    if (kind === 'filter') pump(); // newly visible rows may need pricing / RYM
+  }
+
+  function download(name, text, type) {
+    const a = h('a', { href: URL.createObjectURL(new Blob([text], { type })), download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
   }
 
   function clearCache(prefix) {
@@ -1256,11 +1433,7 @@
         if (e && e.v && !(key in out.links)) out.links[key] = e.v;
       } else if (k.startsWith('rymdata:')) out.data[k.slice(8)] = store.get(k);
     }
-    const blob = new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' });
-    const a = h('a', { href: URL.createObjectURL(blob), download: 'rym-export.json' });
-    document.body.append(a);
-    a.click();
-    a.remove();
+    download('rym-export.json', JSON.stringify(out, null, 1), 'application/json');
   }
 
   function importRym(file) {
@@ -1281,6 +1454,7 @@
       notices.clear();
       suggestionsOff = false;
       historyOff = false;
+      authFailed = null;
       rymBlocked = false;
       rymAutoCount = 0;
       ui.renderNotices();
@@ -1288,6 +1462,341 @@
     for (const r of state.rows) {
       Object.assign(r, { statsDone: false, priceDone: false, rymDone: false, error: null, ref: null, deal: null, savings: null, verdict: null });
     }
+    pump();
+  }
+
+  /* ---------------------- whole-inventory scan ------------------------- */
+
+  // Prices every listing of the seller whose shop page is open, from real
+  // sales history, in a full-screen table with the same filters and sort.
+  const scan = { user: null, rows: null, running: false, stop: false, dirty: false, msg: '', panel: null };
+  const SCAN_SHOW_MAX = 1000;
+  const SCAN_WORKERS = 8;
+
+  function sellerFromPath() {
+    const m = /\/seller\/([^/?#]+)/.exec(location.pathname);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const safeUrl = (u) => (/^https:\/\//i.test(u || '') ? u : '');
+  const dots = (c) => (c === 'high' ? '●●●' : c === 'medium' ? '●●○' : '●○○');
+
+  function scanRowFromListing(l, i) {
+    const rel = l.release || {};
+    const c = (rel.stats && rel.stats.community) || {};
+    const have = c.in_collection != null ? c.in_collection : null;
+    const want = c.in_wantlist != null ? c.in_wantlist : null;
+    return {
+      origIndex: i,
+      listingId: String(l.id),
+      listingUrl: safeUrl(l.uri) || 'https://www.discogs.com/sell/item/' + l.id,
+      releaseId: String(rel.id),
+      artist: cleanArtist(rel.artist || ''),
+      title: rel.title || rel.description || '',
+      format: rel.format || '',
+      year: rel.year || null,
+      cond: condCode(l.condition),
+      sleeve: l.sleeve_condition || '',
+      price: l.price ? { value: l.price.value, currency: l.price.currency } : null,
+      have, want,
+      ratio: have != null && want != null ? want / Math.max(have, 1) : null,
+      statsDone: have != null && want != null,
+      priceDone: false, priceDisp: null, ref: null, deal: null, savings: null, verdict: null,
+      rym: null, rymDone: false, rel: null, error: null,
+    };
+  }
+
+  // RYM data already known locally (no requests).
+  function attachKnownRym(r) {
+    const rel = cacheGet('rel:' + r.releaseId, 365);
+    if (!rel) return;
+    r.rel = rel;
+    const key = rymLinkKey(rel);
+    const manual = store.get('rymlink:' + key);
+    const url = manual !== undefined ? manual : cacheGet('rymauto:' + key, 30);
+    if (!url) return;
+    const d = getRymData(url);
+    r.rym = { url, search: rymSearchUrl(rel), rating: d ? d.rating : null, count: d ? d.count : null };
+  }
+
+  async function scanLoad() {
+    const rows = [];
+    let page = 1;
+    let pages = 1;
+    while (page <= pages && !scan.stop) {
+      scan.msg = 'Loading inventory page ' + page + (pages > 1 ? '/' + pages : '') + '…';
+      scanRender();
+      let j;
+      try {
+        j = await discogsApi('/users/' + encodeURIComponent(scan.user) + '/inventory?status=For%20Sale&per_page=100&page=' + page + '&sort=listed&sort_order=desc');
+      } catch (e) {
+        if (e instanceof NeedToken || page === 1) throw e;
+        notice('Stopped loading the inventory at page ' + page + ': ' + e.message);
+        break;
+      }
+      pages = (j.pagination && j.pagination.pages) || 1;
+      for (const l of j.listings || []) rows.push(scanRowFromListing(l, rows.length));
+      page++;
+    }
+    const rates = await getFx();
+    for (const r of rows) {
+      r.priceDisp = r.price ? convert(r.price.value, r.price.currency, settings().currency, rates) : null;
+      attachKnownRym(r);
+    }
+    scan.rows = rows;
+    // have/want for listings whose inventory entry came without stats
+    const missing = rows.filter((r) => !r.statsDone);
+    let n = 0;
+    await pool(missing, async (r) => {
+      if (scan.stop) return;
+      try {
+        const rel = await getRelease(r.releaseId);
+        setStats(r, rel.have, rel.want);
+      } catch (e) {
+        if (e instanceof NeedToken) throw e;
+        r.error = e.message || String(e);
+        r.statsDone = true;
+      }
+      scan.msg = 'Have/want ' + ++n + '/' + missing.length;
+      scan.dirty = true;
+    }, SCAN_WORKERS);
+  }
+
+  function scanTodo() {
+    const f = settings().filters;
+    return (scan.rows || []).filter((r) => r.statsDone && !r.priceDone && passesStats(r, f));
+  }
+
+  // Rough time left: uncached sales-history pages at the configured rate.
+  function scanEtaMinutes(todo) {
+    const ids = new Set(todo.map((r) => r.releaseId).filter((id) => cacheGet('hist:' + id, 3) === undefined));
+    const rate = Math.min(Math.max(Number(settings().historyRate) || 1, 0.2), 4);
+    return ids.size / rate / 60;
+  }
+
+  async function scanRun(job) {
+    if (scan.running) return;
+    scan.running = true;
+    scan.stop = false;
+    scanRender();
+    try {
+      await job();
+      if (scan.stop) scan.msg = 'Stopped';
+    } catch (e) {
+      if (e instanceof NeedToken) {
+        scan.msg = 'Needs a Discogs token (⚙ Settings)';
+        ui.openSettings();
+      } else {
+        scan.msg = 'Error: ' + (e.message || e);
+      }
+    } finally {
+      scan.running = false;
+      scan.dirty = true;
+      scanRender();
+    }
+  }
+
+  function scanPrice() {
+    return scanRun(async () => {
+      const todo = scanTodo();
+      const ids = new Set(todo.map((r) => r.releaseId).filter((id) => cacheGet('hist:' + id, 3) === undefined));
+      let done = 0;
+      const t0 = Date.now();
+      await pool(todo, async (r) => {
+        if (scan.stop) return;
+        try {
+          await loadPrice(r);
+        } catch (e) {
+          if (e instanceof NeedToken) throw e;
+          r.error = e.message || String(e);
+          r.priceDone = true;
+        }
+        ids.delete(r.releaseId);
+        done++;
+        const rate = Math.min(Math.max(Number(settings().historyRate) || 1, 0.2), 4);
+        const left = Math.ceil(ids.size / rate / 60);
+        scan.msg = 'Priced ' + done + '/' + todo.length + (ids.size ? ' · ~' + left + ' min left' : '') + ' · ' + Math.round((Date.now() - t0) / 1000) + ' s';
+        scan.dirty = true;
+      }, SCAN_WORKERS);
+      if (!scan.stop) scan.msg = 'Priced ' + done + ' listings';
+    });
+  }
+
+  function scanRym() {
+    return scanRun(async () => {
+      const f = settings().filters;
+      const todo = sortRows((scan.rows || []).filter((r) => visible(r, f) && !r.rymDone), settings().sort).slice(0, 200);
+      rymAutoCount = 0;
+      let n = 0;
+      await pool(todo, async (r) => {
+        if (scan.stop) return;
+        try {
+          await loadRym(r);
+        } catch (e) {
+          if (e instanceof NeedToken) throw e;
+          r.rymDone = true;
+        }
+        scan.msg = 'RYM ' + ++n + '/' + todo.length;
+        scan.dirty = true;
+      }, SCAN_WORKERS);
+    });
+  }
+
+  function scanVisible() {
+    const f = settings().filters;
+    return sortRows((scan.rows || []).filter((r) => visible(r, f)), settings().sort);
+  }
+
+  // + = more expensive than worth (same convention as the page badges).
+  const vsWorthPct = (r) => (r.deal == null ? null : -r.deal * 100);
+  function pctText(p) {
+    if (p == null) return '';
+    const q = Math.round(p);
+    return (q > 0 ? '+' : q < 0 ? '−' : '±') + Math.abs(q) + '%';
+  }
+  function basisText(r) {
+    if (!r.ref) return r.error ? '⚠ ' + r.error : r.priceDone ? 'no data' : '';
+    if (r.ref.suggestion) return 'Discogs suggestion';
+    if (r.ref.source === 'sales') return r.ref.n + ' ' + r.cond + ' sales';
+    return r.ref.source + (r.ref.nAll != null ? ', ' + r.ref.nAll + ' sales' : '');
+  }
+
+  function scanRowHtml(r) {
+    const num = (v, text) => '<td class="n" data-v="' + (v == null ? '' : v) + '">' + (text == null ? '' : esc(text)) + '</td>';
+    const m = (v) => (v == null ? null : money(v));
+    const pct = vsWorthPct(r);
+    const y = r.rym;
+    const rymCell = y && y.rating != null
+      ? '<a href="' + esc(safeUrl(y.url)) + '" target="_blank" rel="noopener">' + y.rating.toFixed(2) + '</a> <small>(' + (y.count != null ? y.count.toLocaleString() : '?') + ')</small>'
+      : y && y.url ? '<a href="' + esc(safeUrl(y.url)) + '" target="_blank" rel="noopener">open</a>' : '';
+    const listed = r.priceDisp == null && r.price ? r.price.value + ' ' + r.price.currency : m(r.priceDisp);
+    return '<tr>' +
+      num(pct, pctText(pct)) +
+      '<td data-v="' + (r.verdict ? VERDICT_ORDER.indexOf(r.verdict) : '') + '">' + (r.verdict ? '<span class="ddc-chip ddc-c-' + r.verdict + '">' + esc(VERDICT_LABEL[r.verdict]) + '</span>' : '') + '</td>' +
+      num(r.priceDisp, listed) +
+      num(r.ref ? r.ref.value : null, r.ref ? m(r.ref.value) : null) +
+      num(r.savings, m(r.savings)) +
+      '<td data-v="' + esc(basisText(r)) + '">' + esc(basisText(r)) + (r.ref ? ' <small>' + dots(r.ref.confidence) + '</small>' : '') + '</td>' +
+      '<td data-v="' + (r.cond ? CONDITIONS.findIndex((c) => c.code === r.cond) : '') + '">' + esc(r.cond || '?') + '</td>' +
+      num(r.have, r.have != null ? r.have.toLocaleString() : null) +
+      num(r.want, r.want != null ? r.want.toLocaleString() : null) +
+      num(r.ratio, r.ratio != null ? r.ratio.toFixed(2) : null) +
+      '<td class="n" data-v="' + (y && y.rating != null ? y.rating : '') + '">' + rymCell + '</td>' +
+      '<td class="t" data-v="' + esc((r.artist + ' ' + r.title).toLowerCase()) + '"><a href="' + esc(r.listingUrl) + '" target="_blank" rel="noopener">' + esc(r.artist + ' – ' + r.title) + '</a> <small>' +
+      esc([r.format, r.year].filter(Boolean).join(' · ')) + '</small> <a href="https://www.discogs.com/release/' + esc(r.releaseId) + '" target="_blank" rel="noopener"><small>release</small></a></td>' +
+      '</tr>';
+  }
+  const VERDICT_ORDER = ['steal', 'good', 'fair', 'high', 'overpriced'];
+  const SCAN_HEAD = ['vs worth', 'verdict', 'price', 'worth', 'savings', 'worth based on', 'cond', 'have', 'want', 'want/have', 'RYM', 'release'];
+
+  function scanRender() {
+    if (!scan.panel) return;
+    const rows = scan.rows || [];
+    const vis = scanVisible();
+    const todo = scanTodo();
+    if (scan.running) {
+      scan.priceBtn.textContent = '▶ Price listings';
+    } else {
+      const eta = todo.length ? scanEtaMinutes(todo) : 0;
+      scan.priceBtn.textContent = todo.length ? '▶ Price ' + todo.length + ' listings' + (eta >= 1 ? ' (~' + Math.ceil(eta) + ' min)' : '') : '✓ All matching listings priced';
+    }
+    scan.priceBtn.disabled = scan.running || !scan.rows || !todo.length;
+    scan.rymBtn.disabled = scan.running || !vis.length;
+    scan.stopBtn.disabled = !scan.running;
+    scan.statusEl.textContent = (scan.msg ? scan.msg + ' · ' : '') + rows.length + ' listings for sale · ' + vis.length + ' match the filters' +
+      (vis.length > SCAN_SHOW_MAX ? ' (table shows the first ' + SCAN_SHOW_MAX + '; exports have all)' : '');
+    const scrollTop = scan.tableWrap.scrollTop;
+    scan.tableWrap.innerHTML = '<table class="ddc-scan-table"><thead><tr>' + SCAN_HEAD.map((c) => '<th>' + esc(c) + '</th>').join('') +
+      '</tr></thead><tbody>' + vis.slice(0, SCAN_SHOW_MAX).map(scanRowHtml).join('') + '</tbody></table>';
+    scan.tableWrap.scrollTop = scrollTop;
+  }
+
+  function scanCsv() {
+    const cols = ['vs_worth_pct', 'verdict', 'price', 'worth', 'savings', 'currency', 'worth_based_on', 'confidence', 'sales_in_condition', 'sales_total',
+      'listed_price', 'listed_currency', 'condition', 'sleeve', 'have', 'want', 'ratio', 'rym_rating', 'rym_count', 'rym_url',
+      'artist', 'title', 'format', 'year', 'release_id', 'listing_url'];
+    const round = (v, d = 2) => (v == null ? '' : Number(v.toFixed(d)));
+    const text = (v) => (/^[=@+\-]/.test(String(v || '')) ? "'" + v : v); // no spreadsheet formulas
+    const q = (v) => {
+      const t = v == null ? '' : String(v);
+      return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+    };
+    const lines = scanVisible().map((r) => [
+      round(vsWorthPct(r), 1), r.verdict, round(r.priceDisp), round(r.ref && r.ref.value), round(r.savings), settings().currency,
+      r.ref ? r.ref.source : '', r.ref ? r.ref.confidence : '', r.ref ? r.ref.n : '', r.ref ? r.ref.nAll : '',
+      r.price && r.price.value, r.price && r.price.currency, r.cond, r.sleeve, r.have, r.want, round(r.ratio, 3),
+      r.rym && r.rym.rating, r.rym && r.rym.count, r.rym && r.rym.url,
+      text(r.artist), text(r.title), text(r.format), r.year, r.releaseId, r.listingUrl,
+    ].map(q).join(','));
+    return [cols.join(','), ...lines].join('\n');
+  }
+
+  function scanHtml() {
+    const title = 'Deal scan: ' + scan.user;
+    const rows = scanVisible();
+    return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>' + esc(title) + '</title>' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1"><style>' +
+      'body{font:13px/1.4 system-ui,sans-serif;margin:20px;color:#1d2330}h1{font-size:18px;margin:0 0 4px}.sub{color:#6a7280;margin-bottom:12px}' +
+      'table{border-collapse:collapse;width:100%}th,td{padding:4px 6px;border-bottom:1px solid #e4e7eb;text-align:left;white-space:nowrap;vertical-align:top}' +
+      'th{position:sticky;top:0;background:#f4f5f7;cursor:pointer;user-select:none}td.n{text-align:right;font-variant-numeric:tabular-nums}td.t{white-space:normal;min-width:280px}' +
+      'small{color:#6a7280}a{color:#2156c9}.ddc-chip{padding:1px 7px;border-radius:9px;font-size:12px;background:#eef0f3}' +
+      '.ddc-c-steal{background:#0f7b3e;color:#fff}.ddc-c-good{background:#d8f5e3;color:#0b5d2f}.ddc-c-high{background:#fff4d6;color:#7a5200}.ddc-c-overpriced{background:#fde2e1;color:#9b1c1c}' +
+      '</style></head><body><h1>' + esc(title) + '</h1><div class="sub">' + rows.length + ' listings · ' + esc(new Date().toLocaleString()) +
+      ' · prices in ' + esc(settings().currency) + ' · worth = median of real sales unless stated · click a column to sort</div>' +
+      '<table id="t"><thead><tr>' + SCAN_HEAD.map((c) => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' +
+      rows.map(scanRowHtml).join('\n') + '</tbody></table><script>' +
+      "const t=document.getElementById('t');const dir={};t.tHead.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;const i=th.cellIndex;dir[i]=-(dir[i]||1);" +
+      "const rows=[...t.tBodies[0].rows];rows.sort((a,b)=>{const x=a.cells[i].dataset.v,y=b.cells[i].dataset.v;if(x===''&&y==='')return 0;if(x==='')return 1;if(y==='')return -1;" +
+      "const nx=parseFloat(x),ny=parseFloat(y);return(isNaN(nx)||isNaN(ny)?x.localeCompare(y):nx-ny)*dir[i];});rows.forEach(r=>t.tBodies[0].append(r));});" +
+      '</script></body></html>';
+  }
+
+  function openScanPanel() {
+    if (scan.panel) {
+      scan.panel.style.display = '';
+      scan.controls.textContent = '';
+      scan.controls.append(...buildControls(() => scanRender()));
+      scanRender();
+      return;
+    }
+    scan.user = sellerFromPath();
+    const fileBase = 'deal-scan-' + String(scan.user).replace(/[^\w.-]+/g, '_');
+    scan.priceBtn = h('button', { onclick: () => scanPrice(), style: 'font-weight:600' }, '▶ Price listings');
+    scan.stopBtn = h('button', { onclick: () => { scan.stop = true; scan.msg = 'Stopping…'; scanRender(); } }, '■ Stop');
+    scan.rymBtn = h('button', { onclick: () => scanRym(), title: 'Look up RYM ratings for the first 200 listings shown (slow)' }, 'RYM for shown');
+    scan.controls = h('span', { class: 'ddc-controls' }, buildControls(() => scanRender()));
+    scan.statusEl = h('div', { class: 'ddc-scan-status' });
+    scan.noticesEl = h('div', { class: 'ddc-notices' });
+    scan.tableWrap = h('div', { class: 'ddc-scan-wrap' });
+    scan.panel = h('div', { class: 'ddc-ui ddc-scan' },
+      h('div', { class: 'ddc-bar' },
+        h('span', { class: 'ddc-title' }, 'Whole inventory: ' + scan.user),
+        scan.controls,
+        scan.priceBtn, scan.stopBtn, scan.rymBtn,
+        h('button', { onclick: () => download(fileBase + '.csv', scanCsv(), 'text/csv') }, 'Export CSV'),
+        h('button', { onclick: () => download(fileBase + '.html', scanHtml(), 'text/html') }, 'Export HTML'),
+        h('button', { onclick: () => ui.openSettings() }, '⚙'),
+        h('button', { onclick: closeScanPanel }, '✕ Close')),
+      scan.statusEl, scan.noticesEl, scan.tableWrap);
+    document.body.append(scan.panel);
+    setInterval(() => {
+      if (scan.dirty && scan.panel.style.display !== 'none') {
+        scan.dirty = false;
+        scanRender();
+      }
+    }, 1500);
+    ui.renderNotices();
+    scanRun(async () => {
+      await scanLoad();
+      if (!scan.stop) scan.msg = 'Loaded. Set filters (pricing skips listings that fail have/want/ratio), then press ▶ Price';
+    });
+  }
+
+  function closeScanPanel() {
+    scan.panel.style.display = 'none';
+    ui.refreshControls();
+    applyView(true);
     pump();
   }
 
@@ -1323,6 +1832,7 @@
 
   GM_registerMenuCommand('Deal Checker: settings', () => ui.openSettings());
   GM_registerMenuCommand('Deal Checker: export RYM data', exportRym);
+  if (sellerFromPath()) GM_registerMenuCommand("Deal Checker: scan this seller's whole inventory", () => openScanPanel());
 
   let started = false;
   function start() {
